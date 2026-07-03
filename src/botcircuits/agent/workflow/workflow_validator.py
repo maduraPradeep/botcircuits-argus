@@ -189,6 +189,72 @@ def static_issues(doc: dict, *, base_dir: Path | None = None) -> list[str]:
                 "data it needs is in a workspace file, READ that file in an "
                 "agentAction or via a resolver instead of asking.")
 
+        # mcpAction wiring: the step's mcpConnector must carry enough to
+        # actually open a session and call a tool, so malformed configs are
+        # rejected before execution instead of failing at run time.
+        if stype == "mcpAction":
+            connector = step.get("settings", {}).get("mcpConnector")
+            if not isinstance(connector, dict):
+                issues.append(
+                    f"Step '{sid}' is an `mcpAction` but has no "
+                    "`settings.mcpConnector` object."
+                )
+            else:
+                tool = connector.get("tool")
+                if not isinstance(tool, str) or not tool.strip():
+                    issues.append(
+                        f"Step '{sid}': mcpConnector.tool must be a "
+                        "non-empty string naming the MCP tool to call."
+                    )
+                if not isinstance(connector.get("resultVariable"), str) \
+                        or not connector.get("resultVariable", "").strip():
+                    issues.append(
+                        f"Step '{sid}': mcpConnector.resultVariable must be "
+                        "a non-empty string naming the slot the tool's "
+                        "result is stored in."
+                    )
+                server = connector.get("server")
+                if not isinstance(server, dict):
+                    issues.append(
+                        f"Step '{sid}': mcpConnector.server must be an "
+                        "object ({name, transport, ...})."
+                    )
+                else:
+                    if not isinstance(server.get("name"), str) \
+                            or not server.get("name", "").strip():
+                        issues.append(
+                            f"Step '{sid}': mcpConnector.server.name is "
+                            "required."
+                        )
+                    transport = server.get("transport", "http")
+                    if transport not in ("stdio", "http", "sse"):
+                        issues.append(
+                            f"Step '{sid}': mcpConnector.server.transport "
+                            f"'{transport}' is not one of stdio/http/sse."
+                        )
+                    elif transport == "stdio":
+                        if not isinstance(server.get("command"), str) \
+                                or not server.get("command", "").strip():
+                            issues.append(
+                                f"Step '{sid}': mcpConnector.server "
+                                "transport is 'stdio' but 'command' is "
+                                "missing."
+                            )
+                    else:
+                        if not isinstance(server.get("url"), str) \
+                                or not server.get("url", "").strip():
+                            issues.append(
+                                f"Step '{sid}': mcpConnector.server "
+                                f"transport is '{transport}' but 'url' is "
+                                "missing."
+                            )
+                inp = connector.get("input")
+                if inp is not None and not isinstance(inp, dict):
+                    issues.append(
+                        f"Step '{sid}': mcpConnector.input must be an "
+                        "object of tool arguments when present."
+                    )
+
         # listDecision wiring.
         if stype == "listDecision":
             iv = step.get("itemVariables")

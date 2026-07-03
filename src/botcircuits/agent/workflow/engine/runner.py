@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from botcircuits.usage.run_usage import ActionUsage, RunUsage
 
 from botcircuits.agent.workflow.engine.handlers.choice import evaluate_choices
+from botcircuits.agent.workflow.engine.handlers.mcp_action import run_mcp_action_on_slots
 from botcircuits.agent.workflow.engine.item_resolver import resolve_item_facts
 from botcircuits.agent.workflow.engine.result_render import (
     persist_result,
@@ -388,6 +389,27 @@ async def run_workflow_engine(
                 decisions=decisions,
                 usage=run_usage,
             )
+
+        # mcpAction steps are transparent for segment BATCHING (never in
+        # `current["steps"]`, no LLM call of their own — see
+        # `segments.py::_pausing`), but they aren't inert bookkeeping like
+        # `start`/`systemAction`: they actually call out to an MCP server.
+        # `compute_segments` records every one walked transparently into
+        # this segment's `mcpSteps` (in walk order, including the segment's
+        # own `branchStep` when an mcpAction branches on its own result);
+        # run them now, before building action text or evaluating Tier-0/
+        # branch choices, so anything later in this segment can read the
+        # result via `slots`.
+        for mcp_step_id in current.get("mcpSteps") or []:
+            mcp_step = steps.get(mcp_step_id)
+            if mcp_step is None:
+                continue
+            mcp_note = await run_mcp_action_on_slots(
+                mcp_step, dict(mcp_step.get("settings") or {}), slots,
+            )
+            await _emit(event_sink, "mcp_action", {
+                "step": mcp_step_id, "note": mcp_note,
+            })
 
         branch_step_id = current.get("branchStep")
         branch_variables = (

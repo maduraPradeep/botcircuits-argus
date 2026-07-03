@@ -164,3 +164,34 @@ class LocalMCPManager:
                 raise RuntimeError(text or "MCP tool returned error")
             return text
         return handler
+
+
+async def call_tool_once(
+    server: MCPServer, tool_name: str, arguments: dict | None = None
+) -> str:
+    """Open a single local MCP session against `server`, call `tool_name`
+    once, and return its text result -- then tear the session down.
+
+    For callers (e.g. a workflow step) that invoke one tool per call and
+    don't want to keep a `LocalMCPManager` alive across turns. Reuses
+    `LocalMCPManager` so connection/transport handling has one
+    implementation.
+
+    Raises on connection/auth failure (session start, inside `start()`)
+    or on tool-call failure (`RuntimeError`, mirroring the handler above)
+    -- the caller decides how to turn that into a handled failure instead
+    of letting it crash.
+    """
+    manager = LocalMCPManager([server])
+    async with manager:
+        qualified = f"{server.name}{LocalMCPManager.NAME_SEP}{tool_name}"
+        for tool in manager.tools():
+            if tool.name == qualified:
+                return await tool.handler(arguments or {})
+        available = [
+            t.name.split(LocalMCPManager.NAME_SEP, 1)[-1] for t in manager.tools()
+        ]
+        raise ValueError(
+            f"MCP tool '{tool_name}' not found on server '{server.name}' "
+            f"(available: {available})"
+        )

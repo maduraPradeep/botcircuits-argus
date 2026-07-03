@@ -30,6 +30,18 @@ Shape of each emitted segment::
                                                # workflow root) every step in
                                                # this segment is pinned to;
                                                # None = the run's default
+        "mcpSteps": ["step_x", ...],           # mcpAction step ids walked
+                                               # transparently within this
+                                               # segment (encounter order).
+                                               # Never in `steps` -- mcpAction
+                                               # is non-pausing -- but the
+                                               # runner must still execute
+                                               # them explicitly (they're not
+                                               # inert like start/systemAction
+                                               # today). May include the
+                                               # segment's own `branchStep`
+                                               # when an mcpAction branches
+                                               # on its own result.
     }
 
 `steps` always holds the ordered step ids walked in this segment. The
@@ -86,8 +98,12 @@ def compute_segments(flow: dict) -> list[dict[str, Any]]:
       - A branch step ends the current segment (recorded as `branchStep`);
         each of its choice targets seeds a fresh segment.
       - `start`/`systemAction` steps are transparent for batching: the
-        walk passes through them to the next pausing step. (They still
-        execute in the engine; they just don't get their own LLM call.)
+        walk passes through them to the next pausing step and they don't
+        get their own LLM call. `mcpAction` is transparent the same way
+        for segment BATCHING (never in `steps`, never its own segment
+        boundary unless it branches on its own result), but it isn't inert
+        like `start`/`systemAction` — it's recorded into the segment's
+        `mcpSteps` list so `runner.py` can explicitly invoke it.
     """
     steps: dict[str, dict] = flow.get("steps") or {}
     start = flow.get("start")
@@ -109,6 +125,7 @@ def compute_segments(flow: dict) -> list[dict[str, Any]]:
         ordered: list[str] = []
         branch_step: str | None = None
         segment_agent: str | None = None
+        mcp_steps: list[str] = []
         cursor: str | None = head
         guard = 0
 
@@ -122,6 +139,16 @@ def compute_segments(flow: dict) -> list[dict[str, Any]]:
             step = steps.get(cursor)
             if step is None:
                 break
+
+            # mcpAction is non-pausing (never joins `ordered`, never forces
+            # a segment boundary on its own -- same batching treatment as
+            # `start`/`systemAction`), but unlike those two it does real
+            # work the runner must actually invoke. Record it here so
+            # `runner.py` can call `run_mcp_action_on_slots` explicitly for
+            # every id in `mcpSteps`, in walk order, before the segment's
+            # LLM call/branch eval runs.
+            if step.get("type") == "mcpAction":
+                mcp_steps.append(cursor)
 
             # A `question` always BEGINS its own segment. If we reached one
             # while a segment is already accumulating (it's not this segment's
@@ -182,6 +209,7 @@ def compute_segments(flow: dict) -> list[dict[str, Any]]:
                 "steps": ordered,
                 "branchStep": branch_step,
                 "agent": segment_agent,
+                "mcpSteps": mcp_steps,
             })
 
     return segments

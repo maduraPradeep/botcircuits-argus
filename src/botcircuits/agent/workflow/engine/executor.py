@@ -1,6 +1,6 @@
 """Flow executor — walks the workflow definition step-by-step.
 
-The step-kind discriminator is the top-level `step.type` field. Four
+The step-kind discriminator is the top-level `step.type` field. Five
 values are recognized:
 
   - `start`        → no-op, fall through to `next`.
@@ -13,6 +13,17 @@ values are recognized:
                      tagged `kind: "question"` so the tool wrapper forces
                      a `human_feedback` call (which pauses the loop until
                      the user replies).
+  - `mcpAction`   → NON-pausing. Connects to the configured MCP
+                     server, invokes the configured tool with the
+                     step's (slot-interpolated) input, and stores the
+                     result in slots -- see
+                     `engine/handlers/mcp_action.py`. Branches
+                     immediately like `systemAction`. Connection,
+                     auth, and invocation errors are caught and
+                     surfaced via `<resultVariable>_ok` /
+                     `<resultVariable>_error` slots instead of
+                     raising -- a failed MCP call is a handled step
+                     failure, not a crashed engine.
   - `systemAction` → NON-pausing bookkeeping. The engine records the
                      (slot-interpolated) action text as an audit note
                      and keeps walking — no LLM round-trip. Branching,
@@ -41,6 +52,7 @@ from typing import Any
 
 from botcircuits.agent.workflow.engine.handlers.action import handle_action
 from botcircuits.agent.workflow.engine.handlers.choice import evaluate_choices
+from botcircuits.agent.workflow.engine.handlers.mcp_action import run_mcp_connector
 from botcircuits.agent.workflow.engine.handlers.question import handle_question
 from botcircuits.agent.workflow.engine.state import WorkflowStateContext
 from botcircuits.agent.workflow.engine.utils import fill_text_with_slots
@@ -51,7 +63,7 @@ from botcircuits.agent.workflow.engine.utils import fill_text_with_slots
 _MAX_SYSTEM_CHAIN = 100
 
 
-def _invoke_step(
+async def _invoke_step(
     current_step_id: str,
     step: dict,
     event: dict,
@@ -90,11 +102,27 @@ def _invoke_step(
             next_step = evaluate_choices(
                 step["choices"], event["message"], next_step
             )
+    elif step_type == "mcpAction":
+        # Non-pausing: connect to the configured MCP server, invoke the
+        # tool, and store the result in slots -- no LLM round-trip.
+        # Branching is evaluated IMMEDIATELY (same as systemAction), now
+        # against the result the call just produced.
+        session_context = event["message"]["data"]["sessionContext"]
+        note = await run_mcp_connector(
+            step, settings, session_context, event["workflowStateContext"]
+        )
+        if note.strip():
+            event.setdefault("systemNotes", []).append(note.strip())
+        if step.get("choices"):
+            next_step = evaluate_choices(
+                step["choices"], event["message"], next_step
+            )
     else:
         raise ValueError(
             f"Local workflow engine does not support step type {step_type!r} "
             f"(step {current_step_id!r}). Supported types: 'start', "
-            f"'agentAction', 'question', 'systemAction'. To branch, put "
+            f"'agentAction', 'question', 'systemAction', 'mcpAction'. "
+            f"To branch, put "
             f"`conditions` on an agentAction."
         )
 
@@ -184,7 +212,7 @@ async def run_flow(
                 f"Workflow references unknown step id {current_step_id!r}"
             )
         state_context.set_running_step(current_step_id, step)
-        result = _invoke_step(current_step_id, step, event)
+        result = await _invoke_step(current_step_id, step, event)
 
         # If this step has conditions, defer branching to re-entry —
         # record the pending choice and walk to the static `next` for now.

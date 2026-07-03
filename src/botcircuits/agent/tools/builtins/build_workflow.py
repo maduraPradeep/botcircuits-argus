@@ -76,6 +76,7 @@ OnBuiltCallback = Callable[[dict], Union[None, Awaitable[None]]]
 
 SUPPORTED_STEP_TYPES = {
     "start", "agentAction", "question", "systemAction", "listDecision",
+    "mcpAction",
 }
 
 # Step types that carry a natural-language `settings.action` and may
@@ -173,6 +174,25 @@ def _validate_workflow(workflow: dict) -> str | None:
                         f"step {sid!r}.conditions[{i}].next = {cn!r} does "
                         f"not match any step id"
                     )
+        elif stype == "mcpAction":
+            connector = sc.get("mcpConnector")
+            if not isinstance(connector, dict):
+                return (
+                    f"step {sid!r} is an mcpAction but has no "
+                    f"`mcpConnector` object in settings"
+                )
+            if not isinstance(connector.get("tool"), str) \
+                    or not connector.get("tool", "").strip():
+                return f"step {sid!r}.mcpConnector.tool must be a non-empty string"
+            if not isinstance(connector.get("resultVariable"), str) \
+                    or not connector.get("resultVariable", "").strip():
+                return (
+                    f"step {sid!r}.mcpConnector.resultVariable must be a "
+                    f"non-empty string"
+                )
+            server = connector.get("server")
+            if not isinstance(server, dict) or not server.get("name"):
+                return f"step {sid!r}.mcpConnector.server.name is required"
     return None
 
 
@@ -225,6 +245,12 @@ def _step_summary(workflow: dict) -> list[str]:
         sc = step.get("settings") or {}
         if stype == "start":
             label = "(start)"
+        elif stype == "mcpAction":
+            connector = sc.get("mcpConnector") or {}
+            label = (
+                "MCP call: " + str(connector.get("server", {}).get("name", "?"))
+                + "." + str(connector.get("tool", "?"))
+            )
         else:
             label = sc.get("action") or "(no action)"
         bullets.append(f"  {idx}. [{sid}] {label}")
