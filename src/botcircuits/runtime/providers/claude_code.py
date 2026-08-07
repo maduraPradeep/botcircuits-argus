@@ -21,6 +21,7 @@ This class is the reference CLI impl; codex/openclaw select it via config
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import time
@@ -29,6 +30,7 @@ from typing import Any
 from botcircuits.runtime.base import AgentRuntimeProvider, EventSink, RuntimeConfig
 from botcircuits.runtime.cli_exec import CliExecError, run_cli
 from botcircuits.runtime.result import (
+    extract_json_object,
     normalized_slots_from_stdout,
     segment_result_from_stdout,
 )
@@ -118,6 +120,10 @@ class ClaudeCodeRuntime(AgentRuntimeProvider):
         # instance. A segment pinned to one of these gets `--model <x>`
         # appended to just that invocation's argv.
         self.agents_config = agents_config or {}
+        # Tier-2 extraction cache: (step_id, context_hash) -> extracted dict.
+        # Eliminates repeated no-op extractions in cyclic flows when the
+        # extraction source (last user message + slot context) hasn't changed.
+        self._tier2_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
     def _command(self, *, model: str | None = None) -> list[str]:
         """The spawn argv template, with any run-granted tools appended as
@@ -264,20 +270,36 @@ class ClaudeCodeRuntime(AgentRuntimeProvider):
             print(f"[runtime:{self.name}] {e}", file=sys.stderr)
             return SegmentResult(
                 paused=True,
+                error=f"The '{self.name}' runtime could not be started: {e}",
                 question=(
                     f"The '{self.name}' runtime could not be started: {e}"
                 ),
             )
 
-        if not res.ok:
-            print(
-                f"[runtime:{self.name}] segment CLI exited rc={res.returncode}"
-                f"{' (timeout)' if res.timed_out else ''}: "
-                f"{res.stderr.strip()[:300]}",
-                file=sys.stderr,
-            )
-
         result = segment_result_from_stdout(res.stdout)
+
+        # Fail loudly when the CLI process failed or the stdout didn't contain
+        # the required JSON contract. Without this, empty/unparseable output
+        # is treated as a valid empty capture and cyclic graphs silently spin
+        # on the default branch forever.
+        if not res.ok:
+            err = (
+                f"[runtime:{self.name}] segment CLI exited "
+                f"rc={res.returncode}{' (timeout)' if res.timed_out else ''}: "
+                f"{res.stderr.strip()[:300]}"
+            )
+            print(err, file=sys.stderr)
+            result.error = err
+        elif extract_json_object(res.stdout) is None:
+            # No JSON contract object in the output. The model ignored the
+            # output instructions; we cannot safely route the workflow.
+            err = (
+                f"[runtime:{self.name}] segment produced no parseable JSON "
+                f"contract on stdout"
+            )
+            print(err, file=sys.stderr)
+            result.error = err
+
         # Attach the real token usage this segment billed. The engine folds it
         # into the run's per-action-step token breakdown; None when the runtime
         # reports nothing — the run simply shows no usage for it. Where usage
@@ -289,6 +311,21 @@ class ClaudeCodeRuntime(AgentRuntimeProvider):
         return result
 
     # -- slot resolution ----------------------------------------------------
+
+    def _tier2_context_hash(
+        self, *, step_id: str, slots: dict[str, Any], action_text: str,
+        last_user: str,
+    ) -> str:
+        """Stable hash of the extraction context. Used to skip repeated
+        identical Tier-2 calls in cyclic flows and when the user message is
+        empty and nothing has changed since the last attempt."""
+        blob = json.dumps({
+            "step_id": step_id,
+            "slots": slots,
+            "action_text": action_text,
+            "last_user": last_user,
+        }, sort_keys=True, default=str)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
     async def resolve_slots(
         self,
@@ -326,24 +363,52 @@ class ClaudeCodeRuntime(AgentRuntimeProvider):
         if not unresolved:
             return out
 
-        # Tier 2 — CLI semantic extraction for whatever Tier-0 left empty.
         action_text = _action_text_for_step(flow, step_id)
+        ctx_hash = self._tier2_context_hash(
+            step_id=step_id, slots={**slots, **out},
+            action_text=action_text, last_user=last_user,
+        )
+        cache_key = (step_id, ctx_hash)
+
+        # Guard + memoize. When the user's last message is empty and we've
+        # already attempted this exact context, there is nothing new to extract
+        # from — skip the expensive CLI spawn and reuse the previous result.
+        # This eliminates the 100%-waste Tier-2 calls in cyclic flows.
+        cached = self._tier2_cache.get(cache_key)
+        if cached is not None:
+            if not last_user:
+                print(
+                    f"[runtime:{self.name}] tier2 skipped for {step_id}: "
+                    "empty user message and unchanged context",
+                    file=sys.stderr,
+                )
+            out.update(cached)
+            return out
+
+        # Tier 2 — CLI semantic extraction for whatever Tier-0 left empty.
         prompt = _resolve_tier2_prompt(
             unresolved, {**slots, **out}, action_text, last_user,
         )
         try:
             res = await run_cli(
-                self._command(), prompt, timeout=self.config.timeout,
+                self._command(model=None), prompt, timeout=self.config.timeout,
                 cwd=self.config.cwd,
             )
         except CliExecError as e:
             print(f"[runtime:{self.name}] tier2 resolve skipped: {e}",
                   file=sys.stderr)
+            self._tier2_cache[cache_key] = {}
             return out
 
+        if not res.ok:
+            print(
+                f"[runtime:{self.name}] tier2 resolve exited "
+                f"rc={res.returncode}{' (timeout)' if res.timed_out else ''}: "
+                f"{res.stderr.strip()[:300]}",
+                file=sys.stderr,
+            )
+
         extracted = normalized_slots_from_stdout(res.stdout)
-        if not extracted:
-            return out
 
         # Same guards the native normalizer applies: restrict to requested
         # variable names and drop values not present in the source context.
@@ -356,6 +421,7 @@ class ClaudeCodeRuntime(AgentRuntimeProvider):
             action_text or "",
             last_user or "",
         ])
+        filtered: dict[str, Any] = {}
         for name, value in extracted.items():
             if name not in allowed:
                 continue
@@ -366,7 +432,9 @@ class ClaudeCodeRuntime(AgentRuntimeProvider):
                     file=sys.stderr,
                 )
                 continue
-            out[name] = value
+            filtered[name] = value
+        self._tier2_cache[cache_key] = filtered
+        out.update(filtered)
         return out
 
 

@@ -28,6 +28,7 @@ agent's existing tools / skills / MCP wiring.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Protocol
 from uuid import uuid4
@@ -46,6 +47,7 @@ from botcircuits.agent.workflow.engine.result_render import (
 )
 from botcircuits.agent.workflow.engine.tier0_resolver import resolve_tier0
 from botcircuits.agent.workflow.engine.utils import fill_text_with_slots
+from botcircuits.agent.workflow.slot_resolver import resolve_slots as resolve_slots_tier0
 from botcircuits.agent.workflow.variable_normalizer import variables_for_step
 
 
@@ -85,6 +87,10 @@ class SegmentResult:
     #: block on stdout). ``None`` when the runtime reports no usage. Carried so
     #: the run can publish a per-action-step token breakdown plus a total.
     usage: "ActionUsage | None" = None
+    #: Non-empty when the segment runtime failed (CLI error, unparseable
+    #: contract, empty capture on a non-zero exit). The runner aborts the
+    #: workflow with this diagnostic rather than silently defaulting.
+    error: str = ""
 
 
 @dataclass
@@ -108,6 +114,10 @@ class EngineResult:
     #: providers and CLI runtimes that report it); empty when no runtime in
     #: the run reported any usage.
     usage: "RunUsage | None" = None
+    #: Non-empty when the engine aborted because of a runtime error or a
+    #: no-progress loop. Consumers should surface this as an error, not a
+    #: normal completion.
+    error: str = ""
 
 
 class SegmentRunner(Protocol):
@@ -166,6 +176,122 @@ def _action_texts(flow: dict, step_ids: list[str], slots: dict) -> list[str]:
     return [a for a in out if a]
 
 
+def _is_pure_question_segment(flow: dict, segment: dict) -> bool:
+    """True when the segment is a single, static `question` step.
+
+    Such segments don't need an LLM call: the engine already has the text,
+    and on resume deterministic Tier-0 extraction can fill the branch
+    variable from the user's reply.
+    """
+    seg_steps = segment.get("steps") or []
+    if len(seg_steps) != 1:
+        return False
+    steps = flow.get("steps") or {}
+    step = steps.get(seg_steps[0]) or {}
+    return step.get("type") == "question"
+
+
+def _question_text(flow: dict, segment: dict, slots: dict) -> str:
+    """Slot-interpolated text of the question step in this segment."""
+    seg_steps = segment.get("steps") or []
+    steps = flow.get("steps") or {}
+    step = steps.get(seg_steps[0]) or {} if seg_steps else {}
+    action = (step.get("settings") or {}).get("action") or ""
+    return fill_text_with_slots(action, {"slots": slots}) if action else ""
+
+
+def _run_question_segment_native(
+    flow: dict,
+    segment: dict,
+    *,
+    slots: dict[str, Any],
+    branch_variables: list[dict],
+) -> SegmentResult:
+    """Engine-native handling for a single `question` step.
+
+    First entry (no user reply yet): pause immediately with the static
+    question text — zero tokens, no CLI spawn.
+
+    Resume (a reply is present): run deterministic Tier-0 extraction on the
+    reply to fill any branch variables, then let the engine evaluate the
+    branch normally. This keeps simple yes/no and exact-match questions
+    fully deterministic.
+    """
+    last_user = slots.get("__last_user_message__", "")
+    if not last_user:
+        return SegmentResult(
+            paused=True,
+            question=_question_text(flow, segment, slots),
+        )
+
+    # Resume: extract branch variables from the reply without an LLM call.
+    step_id = (segment.get("steps") or [None])[0]
+    resolved, _ = resolve_slots_tier0(
+        flow=flow,
+        step_id=step_id,
+        variables=branch_variables,
+        raw_args={},
+        saved_slots=slots,
+        last_user_message=last_user,
+    )
+    return SegmentResult(
+        captured_slots=resolved,
+        text=f"User reply: {last_user}",
+    )
+
+
+def _apply_slot_op(slots: dict[str, Any], op: dict) -> None:
+    """Execute one declarative slot operation on `slots` in place.
+
+    Supported ops:
+      - {"set": <var>, "value": <value>}     → slots[var] = value
+      - {"increment": <var>, "by": <n>}      → slots[var] += n
+        (defaults to 1 when "by" is absent)
+    """
+    if not isinstance(op, dict):
+        return
+    if "set" in op:
+        name = op["set"]
+        if isinstance(name, str) and name:
+            slots[name] = op.get("value")
+    elif "increment" in op:
+        name = op["increment"]
+        if isinstance(name, str) and name:
+            by = op.get("by", 1)
+            try:
+                current = slots.get(name, 0) or 0
+                slots[name] = current + by
+            except TypeError:
+                pass
+
+
+def _run_pre_system_steps(
+    flow: dict,
+    segment: dict,
+    slots: dict[str, Any],
+) -> list[str]:
+    """Execute engine-side `systemAction` steps attached to a segment.
+
+    Applies declarative `slotOps` directly to `slots`. For systemActions
+    without slot ops (legacy / un-migrated flows), the slot-interpolated
+    action text is returned as an audit note so it still rides into the
+    segment prompt.
+    """
+    steps = flow.get("steps") or {}
+    notes: list[str] = []
+    for step_id in segment.get("preSystemSteps") or []:
+        step = steps.get(step_id) or {}
+        settings = step.get("settings") or {}
+        for op in settings.get("slotOps") or []:
+            _apply_slot_op(slots, op)
+        action = settings.get("action")
+        if isinstance(action, str) and action.strip():
+            note = fill_text_with_slots(action, {"slots": slots})
+            if note.strip():
+                notes.append(note.strip())
+    return notes
+
+
 def _branch_variable_names(flow: dict) -> set[str]:
     """Every variable name referenced by any step's branch `choices`.
 
@@ -203,6 +329,24 @@ def _eval_message(workflow_name: str, slots: dict) -> dict:
         "channel": "agent",
         "data": {"sessionContext": {"slots": slots}},
     }
+
+
+def _error_result(
+    workflow_name: str,
+    error: str,
+    slots: dict[str, Any],
+    decisions: list[dict],
+    run_usage: "RunUsage | None",
+) -> EngineResult:
+    """Abort the run with a diagnostic error result."""
+    return EngineResult(
+        done=True,
+        error=error,
+        summary=f"workflow {workflow_name} aborted: {error}",
+        slots=slots,
+        decisions=decisions,
+        usage=run_usage,
+    )
 
 
 #: Interpreters whose first script argument is the meaningful "tool" name —
@@ -377,22 +521,43 @@ async def run_workflow_engine(
 
     last_text = ""
     walked = 0
+    # No-progress guard: count consecutive entries into the same segment with
+    # identical visible slots. This catches the pathological case where a
+    # broken runtime returns empty captures and the graph spins on its default
+    # branch forever. The threshold (3) gives one retry a chance to recover.
+    _NO_PROGRESS_LIMIT = 3
+    progress_counter: dict[tuple[str, str], int] = {}
+
     while current is not None:
         walked += 1
         if walked > _MAX_SEGMENTS:
-            return EngineResult(
-                done=True,
-                summary=f"workflow {workflow_name}: stopped after "
-                        f"{_MAX_SEGMENTS} segments (branch cycle?)",
-                slots=slots,
-                decisions=decisions,
-                usage=run_usage,
+            return _error_result(
+                workflow_name,
+                f"stopped after {_MAX_SEGMENTS} segments (branch cycle?)",
+                slots, decisions, run_usage,
+            )
+
+        visible_slots = {k: v for k, v in slots.items() if not k.startswith("__")}
+        prog_key = (current.get("id") or "", json.dumps(visible_slots, sort_keys=True, default=str))
+        prog_count = progress_counter.get(prog_key, 0) + 1
+        progress_counter[prog_key] = prog_count
+        if prog_count >= _NO_PROGRESS_LIMIT:
+            return _error_result(
+                workflow_name,
+                f"no progress: segment {prog_key[0]} entered {_NO_PROGRESS_LIMIT} "
+                "times with identical slots (runtime returning empty captures?)",
+                slots, decisions, run_usage,
             )
 
         branch_step_id = current.get("branchStep")
         branch_variables = (
             variables_for_step(flow, branch_step_id) if branch_step_id else []
         )
+        branch_step = steps.get(branch_step_id) or {} if branch_step_id else {}
+        # Engine-side `systemAction` steps attached to this segment. They run
+        # BEFORE the LLM call so counters/flags are deterministic and any
+        # slot they set can be reflected in the action text below.
+        system_notes = _run_pre_system_steps(flow, current, slots)
         # Carried key-value memory: declared non-branch variables a segment may
         # produce (e.g. `scraped_jobs`) so a later stateless segment reads them.
         data_variables = _data_variables(flow)
@@ -408,6 +573,43 @@ async def run_workflow_engine(
             "slots": dict(slots),
         })
 
+        # Engine-native `question` step. A single static question needs no LLM
+        # call: the engine already has the text, and on resume Tier-0
+        # deterministic extraction can fill branch variables from the reply.
+        seg: SegmentResult | None = None
+        captured_keys: set[str] = set()
+        if _is_pure_question_segment(flow, current):
+            seg = _run_question_segment_native(
+                flow, current, slots=slots,
+                branch_variables=branch_variables,
+            )
+            _account(seg, current.get("id"), current.get("agent"))
+            if seg.error:
+                return _error_result(
+                    workflow_name, seg.error, slots, decisions, run_usage,
+                )
+            if seg.paused:
+                return EngineResult(
+                    paused=True,
+                    question=seg.question,
+                    paused_step=current.get("id"),
+                    slots=slots,
+                    decisions=decisions,
+                    usage=run_usage,
+                )
+            # Resume: fold captured slots, clear the consumed reply, and
+            # continue exactly like a normal segment return.
+            captured_keys = set(seg.captured_slots)
+            if seg.captured_slots:
+                slots.update(seg.captured_slots)
+            if not branch_step_id:
+                slots.pop("__last_user_message__", None)
+                nxt = _static_next_after(current, steps)
+                current = by_id.get(nxt) if nxt else None
+                continue
+            # Branching question: fall through to the deterministic branch
+            # evaluation using the captured slots from Tier-0 extraction.
+
         # S4 — Tier-0 skip. When the segment is a SINGLE branch step explicitly
         # marked deterministic and EVERY one of its branch variables resolves in
         # code (resolver specs on all of them), the engine fills the slots
@@ -416,58 +618,99 @@ async def run_workflow_engine(
         # step has no side effects worth an LLM (it's a pure read-and-decide);
         # without it we always run the segment, so the skip can never drop a
         # step that actually does work.
-        tier0 = None
-        branch_step = steps.get(branch_step_id) or {} if branch_step_id else {}
-        if (branch_step_id
+        if seg is None:
+            tier0 = None
+            if (branch_step_id
                 and branch_step.get("deterministic")
                 and current.get("steps") == [branch_step_id]):
-            tier0 = resolve_tier0(branch_variables, slots, base_dir=_BASE_DIR())
-        if tier0 is not None:
-            slots.update(tier0)
-            captured_keys = set(tier0)
-            default_next = branch_step.get("next")
-            chosen = evaluate_choices(
-                branch_step.get("choices") or [],
-                _eval_message(workflow_name, slots),
-                default_next,
-            )
-            decisions.extend(_record_decision(
-                branch_step, chosen, default_next, slots, captured_keys,
-            ))
-            await _emit(event_sink, "branch", {
-                "step": branch_step_id,
-                "chosen_next": chosen,
-                "default_next": default_next,
-                "branched": chosen is not None and chosen != default_next,
-                "slots": dict(slots),
-                "tier0": True,
-            })
-            current = by_id.get(chosen) if chosen else None
-            continue
+                tier0 = resolve_tier0(branch_variables, slots, base_dir=_BASE_DIR())
+            if tier0 is not None:
+                slots.update(tier0)
+                captured_keys = set(tier0)
+                default_next = branch_step.get("next")
+                chosen = evaluate_choices(
+                    branch_step.get("choices") or [],
+                    _eval_message(workflow_name, slots),
+                    default_next,
+                )
+                decisions.extend(_record_decision(
+                    branch_step, chosen, default_next, slots, captured_keys,
+                ))
+                await _emit(event_sink, "branch", {
+                    "step": branch_step_id,
+                    "chosen_next": chosen,
+                    "default_next": default_next,
+                    "branched": chosen is not None and chosen != default_next,
+                    "slots": dict(slots),
+                    "tier0": True,
+                })
+                current = by_id.get(chosen) if chosen else None
+                continue
 
-        # S3 — listDecision. The model reports a LIST of per-item fact-sets in
-        # one segment; the engine decides each element deterministically via the
-        # same `evaluate_choices`, accumulating one record per element into the
-        # `collectInto` slot. One LLM call → N deterministic decisions; the model
-        # never picks an outcome word. Cost scales with branches (one segment),
-        # not items.
-        if branch_step_id and branch_step.get("type") == "listDecision":
-            # S4-exec — if the step declares how to gather per-item facts
-            # deterministically (itemSource + itemFacts), the ENGINE runs the
-            # pricer per item itself and skips the LLM entirely. Otherwise the
-            # model reports the fact list (S3 Tier-1).
-            # Capture each pricer exec so we can surface it on the stream after
-            # resolution (the resolver is sync; the sink is async).
-            execs: list[tuple[list, str, int, bool]] = []
-            engine_items = resolve_item_facts(
-                branch_step, base_dir=_BASE_DIR(),
-                on_exec=(lambda argv, out, rc, err:
-                         execs.append((argv, out, rc, err)))
-                if event_sink is not None else None,
-            )
-            if engine_items is not None:
-                await _emit_execs(event_sink, execs)
-                decided = _decide_list(workflow_name, branch_step, engine_items)
+            # S3 — listDecision. The model reports a LIST of per-item fact-sets in
+            # one segment; the engine decides each element deterministically via the
+            # same `evaluate_choices`, accumulating one record per element into the
+            # `collectInto` slot. One LLM call → N deterministic decisions; the model
+            # never picks an outcome word. Cost scales with branches (one segment),
+            # not items.
+            if branch_step_id and branch_step.get("type") == "listDecision":
+                # S4-exec — if the step declares how to gather per-item facts
+                # deterministically (itemSource + itemFacts), the ENGINE runs the
+                # pricer per item itself and skips the LLM entirely. Otherwise the
+                # model reports the fact list (S3 Tier-1).
+                # Capture each pricer exec so we can surface it on the stream after
+                # resolution (the resolver is sync; the sink is async).
+                execs: list[tuple[list, str, int, bool]] = []
+                engine_items = resolve_item_facts(
+                    branch_step, base_dir=_BASE_DIR(),
+                    on_exec=(lambda argv, out, rc, err:
+                             execs.append((argv, out, rc, err)))
+                    if event_sink is not None else None,
+                )
+                if engine_items is not None:
+                    await _emit_execs(event_sink, execs)
+                    decided = _decide_list(workflow_name, branch_step, engine_items)
+                    collect_into = branch_step.get("collectInto")
+                    if isinstance(collect_into, str) and collect_into:
+                        slots[collect_into] = decided
+                    decisions.extend(
+                        {"step": branch_step_id, "item": d} for d in decided
+                    )
+                    nxt = branch_step.get("next")
+                    current = by_id.get(nxt) if nxt else None
+                    continue
+
+                item_vars = branch_step.get("itemVariables") or []
+                # Pass `agent` only when the segment is pinned to one, so simple
+                # SegmentRunner callables (and tests) that don't accept the kwarg
+                # keep working — same rationale as `data_variables` below.
+                seg_kwargs: dict[str, Any] = {}
+                segment_agent = current.get("agent")
+                if segment_agent:
+                    seg_kwargs["agent"] = segment_agent
+                seg = await run_segment(
+                    actions=actions,
+                    branch_variables=[],
+                    system_notes=system_notes,
+                    slots=slots,
+                    item_variables=item_vars,
+                    **seg_kwargs,
+                )
+                _account(seg, current.get("id"), segment_agent)
+                if seg.error:
+                    return _error_result(
+                        workflow_name, seg.error, slots, decisions, run_usage,
+                    )
+                if seg.paused:
+                    return EngineResult(
+                        paused=True, question=seg.question,
+                        paused_step=current.get("id"), slots=slots,
+                        needs_tool=list(seg.needs_tool),
+                        decisions=decisions, usage=run_usage,
+                    )
+                decided = _decide_list(
+                    workflow_name, branch_step, seg.captured_items,
+                )
                 collect_into = branch_step.get("collectInto")
                 if isinstance(collect_into, str) and collect_into:
                     slots[collect_into] = decided
@@ -478,94 +721,61 @@ async def run_workflow_engine(
                 current = by_id.get(nxt) if nxt else None
                 continue
 
-            item_vars = branch_step.get("itemVariables") or []
-            # Pass `agent` only when the segment is pinned to one, so simple
+            # Pass `data_variables`/`agent` only when present so simple
             # SegmentRunner callables (and tests) that don't accept the kwarg
-            # keep working — same rationale as `data_variables` below.
+            # keep working — mirrors how `item_variables` is passed only on the
+            # listDecision path.
             seg_kwargs: dict[str, Any] = {}
+            if data_variables:
+                seg_kwargs["data_variables"] = data_variables
             segment_agent = current.get("agent")
             if segment_agent:
                 seg_kwargs["agent"] = segment_agent
             seg = await run_segment(
                 actions=actions,
-                branch_variables=[],
-                system_notes=[],
+                branch_variables=branch_variables,
+                system_notes=system_notes,
                 slots=slots,
-                item_variables=item_vars,
                 **seg_kwargs,
             )
             _account(seg, current.get("id"), segment_agent)
+            if seg.error:
+                return _error_result(
+                    workflow_name, seg.error, slots, decisions, run_usage,
+                )
+            last_text = seg.text or last_text
+
+            # User-interaction pause: yield control so the user can reply. The
+            # next workflow-tool call resumes from this same segment.
             if seg.paused:
                 return EngineResult(
-                    paused=True, question=seg.question,
-                    paused_step=current.get("id"), slots=slots,
+                    paused=True,
+                    question=seg.question,
+                    paused_step=current.get("id"),
                     needs_tool=list(seg.needs_tool),
-                    decisions=decisions, usage=run_usage,
+                    slots=slots,
+                    decisions=decisions,
+                    usage=run_usage,
                 )
-            decided = _decide_list(
-                workflow_name, branch_step, seg.captured_items,
-            )
-            collect_into = branch_step.get("collectInto")
-            if isinstance(collect_into, str) and collect_into:
-                slots[collect_into] = decided
-            decisions.extend(
-                {"step": branch_step_id, "item": d} for d in decided
-            )
-            nxt = branch_step.get("next")
-            current = by_id.get(nxt) if nxt else None
-            continue
 
-        # Pass `data_variables`/`agent` only when present so simple
-        # SegmentRunner callables (and tests) that don't accept the kwarg
-        # keep working — mirrors how `item_variables` is passed only on the
-        # listDecision path.
-        seg_kwargs: dict[str, Any] = {}
-        if data_variables:
-            seg_kwargs["data_variables"] = data_variables
-        segment_agent = current.get("agent")
-        if segment_agent:
-            seg_kwargs["agent"] = segment_agent
-        seg = await run_segment(
-            actions=actions,
-            branch_variables=branch_variables,
-            system_notes=[],
-            slots=slots,
-            **seg_kwargs,
-        )
-        _account(seg, current.get("id"), segment_agent)
-        last_text = seg.text or last_text
+            # Tier-1 capture: fold the reported branch slots into context.
+            captured_keys = set(seg.captured_slots)
+            if seg.captured_slots:
+                slots.update(seg.captured_slots)
 
-        # User-interaction pause: yield control so the user can reply. The
-        # next workflow-tool call resumes from this same segment.
-        if seg.paused:
-            return EngineResult(
-                paused=True,
-                question=seg.question,
-                paused_step=current.get("id"),
-                needs_tool=list(seg.needs_tool),
-                slots=slots,
-                decisions=decisions,
-                usage=run_usage,
-            )
-
-        # Tier-1 capture: fold the reported branch slots into context.
-        captured_keys = set(seg.captured_slots)
-        if seg.captured_slots:
-            slots.update(seg.captured_slots)
-
-        # Non-branching segment: advance to the segment seeded by the last
-        # step's static `next` (computed at build time as another segment
-        # head), or end the workflow.
-        if not branch_step_id:
+            # Non-branching segment: advance to the segment seeded by the last
+            # step's static `next` (computed at build time as another segment
+            # head), or end the workflow.
+            if not branch_step_id:
             # The resume reply was the answer to THIS segment's question; it has
-            # now been consumed (run_segment saw it). Clear it before advancing
-            # so a later question step reached on the same in-process walk
-            # (e.g. a retry loop back to ask_order_id) pauses for fresh input
-            # instead of re-consuming the stale reply and spinning forever.
-            slots.pop("__last_user_message__", None)
-            nxt = _static_next_after(current, steps)
-            current = by_id.get(nxt) if nxt else None
-            continue
+                # now been consumed (run_segment saw it). Clear it before advancing
+                # so a later question step reached on the same in-process walk
+                # (e.g. a retry loop back to ask_order_id) pauses for fresh input
+                # instead of re-consuming the stale reply and spinning forever.
+                slots.pop("__last_user_message__", None)
+                nxt = _static_next_after(current, steps)
+                current = by_id.get(nxt) if nxt else None
+                continue
 
         # Branch segment. Backfill any still-empty branch variable via the
         # Tier-0/Tier-2 hook before evaluating, so a value the model didn't

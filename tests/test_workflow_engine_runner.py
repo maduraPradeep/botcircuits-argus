@@ -393,3 +393,244 @@ def test_data_variable_absent_means_no_data_kwarg():
     res = asyncio.run(run_workflow_engine(
         _built(_branch_flow()), workflow_name="br", run_segment=run))
     assert res.done
+
+
+# -- engine-native question steps --------------------------------------------
+
+
+def test_pure_question_pauses_without_calling_runner():
+    """A single static question step should pause directly from the engine,
+    never invoking the segment runner (zero tokens, no CLI spawn)."""
+    calls: list[list[str]] = []
+
+    async def run(*, actions, branch_variables, system_notes, slots):
+        calls.append(list(actions))
+        return SegmentResult(text="should not run", captured_slots={})
+
+    flow = _built({
+        "start": "start",
+        "variables": [],
+        "steps": {
+            "start": {"type": "start", "next": "ask"},
+            "ask": {
+                "type": "question",
+                "settings": {"action": "What is your name?"},
+                "next": "end",
+            },
+            "end": {"type": "agentAction", "settings": {"action": "done"}},
+        },
+    })
+    res = asyncio.run(run_workflow_engine(
+        flow, workflow_name="q", run_segment=run))
+    assert res.paused and not res.done
+    assert res.question == "What is your name?"
+    assert res.paused_step == "start"
+    assert calls == []
+
+
+def test_branching_question_resume_uses_tier0_extraction():
+    """On resume, a branching question extracts the branch variable from the
+    user's reply using deterministic Tier-0 resolution, not an LLM call."""
+    calls: list[list[str]] = []
+
+    async def run(*, actions, branch_variables, system_notes, slots):
+        calls.append(list(actions))
+        return SegmentResult(text="ran", captured_slots={})
+
+    flow = _built({
+        "start": "start",
+        "variables": [
+            {"variableName": "again", "dataType": "string",
+             "description": "continue?"},
+        ],
+        "steps": {
+            "start": {"type": "start", "next": "ask"},
+            "ask": {
+                "type": "question",
+                "settings": {"action": "Continue? (yes/no)"},
+                "next": "end",
+                "choices": [{
+                    "operator": "OR",
+                    "expressionList": [
+                        {"variable": "again", "operator": "is", "value": "yes"}
+                    ],
+                    "next": "start",
+                }],
+            },
+            "end": {"type": "agentAction", "settings": {"action": "done"}},
+        },
+    })
+
+    # First entry: pause.
+    r = asyncio.run(run_workflow_engine(
+        flow, workflow_name="bq", run_segment=run))
+    assert r.paused and r.question == "Continue? (yes/no)"
+    assert calls == []
+
+    # Resume with "yes": Tier-0 exact-match extraction routes to start.
+    s = {**r.slots, "__last_user_message__": "yes"}
+    r = asyncio.run(run_workflow_engine(
+        flow, workflow_name="bq", run_segment=run,
+        start_step_id=r.paused_step, slots=s))
+    assert r.paused  # loops back to start → ask again
+    assert r.paused_step == "start"
+    # The segment runner was never invoked for the question itself.
+    assert calls == []
+
+
+# -- engine-native systemAction slot ops --------------------------------------
+
+
+def test_system_action_slot_ops_run_before_segment():
+    """A systemAction with declarative slotOps should execute engine-side and
+    the following segment's runner should see the updated slots."""
+    seen_slots: dict = {}
+    seen_notes: list[str] = []
+
+    async def run(*, actions, branch_variables, system_notes, slots,
+                  data_variables=None, **_):
+        seen_slots.update(slots)
+        seen_notes.extend(system_notes or [])
+        return SegmentResult(text="ok", captured_slots={"ready": True})
+
+    flow = _built({
+        "start": "start",
+        "variables": [
+            {"variableName": "counter", "dataType": "number",
+             "description": "counter"},
+            {"variableName": "ready", "dataType": "boolean",
+             "description": "ready"},
+        ],
+        "steps": {
+            "start": {"type": "start", "next": "init"},
+            "init": {
+                "type": "systemAction",
+                "settings": {
+                    "action": "Initialize counter=5",
+                    "slotOps": [
+                        {"set": "counter", "value": 5},
+                    ],
+                },
+                "next": "work",
+            },
+            "work": {
+                "type": "agentAction",
+                "settings": {"action": "do work"},
+                "next": "end",
+                "choices": [{
+                    "operator": "AND",
+                    "expressionList": [
+                        {"variable": "counter", "operator": "greater than",
+                         "value": 0}
+                    ],
+                    "next": "end",
+                }],
+            },
+            "end": {"type": "agentAction", "settings": {"action": "finish"}},
+        },
+    })
+    res = asyncio.run(run_workflow_engine(
+        flow, workflow_name="sys", run_segment=run))
+    assert res.done and not res.paused
+    # The runner saw the counter set by the engine-side systemAction.
+    assert seen_slots.get("counter") == 5
+    # The systemAction audit note rode into the segment prompt.
+    assert any("Initialize counter=5" in n for n in seen_notes)
+
+
+def test_system_action_increment_op():
+    """The increment slot op advances a counter deterministically."""
+    seen: list[dict] = []
+
+    async def run(*, actions, branch_variables, system_notes, slots,
+                  data_variables=None, **_):
+        seen.append(dict(slots))
+        return SegmentResult(text="ok", captured_slots={})
+
+    flow = _built({
+        "start": "start",
+        "variables": [
+            {"variableName": "counter", "dataType": "number",
+             "description": "counter"},
+        ],
+        "steps": {
+            "start": {"type": "start", "next": "bump"},
+            "bump": {
+                "type": "systemAction",
+                "settings": {
+                    "action": "Bump counter",
+                    "slotOps": [
+                        {"increment": "counter", "by": 1},
+                    ],
+                },
+                "next": "work",
+            },
+            "work": {
+                "type": "agentAction", "settings": {"action": "do work"},
+                "next": "end",
+            },
+            "end": {"type": "agentAction", "settings": {"action": "finish"}},
+        },
+    })
+    res = asyncio.run(run_workflow_engine(
+        flow, workflow_name="inc", run_segment=run, slots={"counter": 2}))
+    assert res.done
+    assert seen[0].get("counter") == 3
+
+
+# -- failure / no-progress guards --------------------------------------------
+
+
+def test_runtime_error_aborts_run():
+    """A SegmentResult carrying `error` should abort the workflow immediately
+    with a diagnostic, not silently default-branch."""
+    async def run(*, actions, branch_variables, system_notes, slots):
+        return SegmentResult(error="runtime exploded")
+
+    res = asyncio.run(run_workflow_engine(
+        _built(_branch_flow()), workflow_name="err", run_segment=run))
+    assert res.done and res.error
+    assert "runtime exploded" in res.error
+
+
+def test_no_progress_guard_aborts_empty_capture_loop():
+    """If the same segment is entered repeatedly with identical slots, the
+    engine aborts instead of spinning forever on empty captures."""
+    calls = 0
+
+    async def run(*, actions, branch_variables, system_notes, slots,
+                  data_variables=None, **_):
+        nonlocal calls
+        calls += 1
+        return SegmentResult(text="ok", captured_slots={})
+
+    # A cyclic branch: color empty → default next loops back to the same step.
+    flow = _built({
+        "start": "start",
+        "variables": [
+            {"variableName": "color", "dataType": "string",
+             "description": "the color"},
+        ],
+        "steps": {
+            "start": {"type": "start", "next": "s1"},
+            "s1": {
+                "type": "agentAction",
+                "settings": {"action": "pick a color"},
+                "next": "s1",  # loop back on default
+                "choices": [{
+                    "operator": "OR",
+                    "expressionList": [
+                        {"variable": "color", "operator": "is", "value": "red"}
+                    ],
+                    "next": "end",
+                }],
+            },
+            "end": {"type": "agentAction", "settings": {"action": "done"}},
+        },
+    })
+    res = asyncio.run(run_workflow_engine(
+        flow, workflow_name="loop", run_segment=run))
+    assert res.done and res.error
+    assert "no progress" in res.error
+    # The runner was invoked a few times, not 500.
+    assert calls < 5

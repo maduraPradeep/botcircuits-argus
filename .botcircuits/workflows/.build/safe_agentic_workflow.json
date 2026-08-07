@@ -62,7 +62,7 @@
       {
         "variableName": "human_rejection_category",
         "dataType": "string",
-        "description": "Category of the human's rejection reason at PR approval: 'implementation' for coding/implementation defects, 'acceptance_criteria' for QAS-level issues, or 'architecture' for design issues."
+        "description": "Which category of problem the human cited when rejecting the PR: 'implementation' (coding defect), 'acceptance_criteria' (QAS-level issue), or 'architecture' (design issue)."
       }
     ],
     "steps": {
@@ -73,14 +73,14 @@
       "collect_task": {
         "type": "question",
         "settings": {
-          "action": "Describe the task: feature/problem to solve, specific requirements, acceptance criteria (if known), and context (tech stack, constraints)."
+          "action": "Please describe the task you want implemented. Include: the feature or problem to solve, specific requirements, acceptance criteria if you already have them, and relevant context (tech stack, constraints, etc.)."
         },
         "next": "requirements_gate"
       },
       "requirements_gate": {
         "type": "agentAction",
         "settings": {
-          "action": "Business Systems Analyst. Review task_description (+ any new clarification) and derive acceptance_criteria: specific, testable definition of done. If criteria are already clear, formalize them. If requirements are missing, ambiguous, or too vague, set requirements_complete=false and record exactly what's missing/unclear. Else set requirements_complete=true. Do not guess at missing requirements."
+          "action": "You are a Business Systems Analyst. Review task_description (and any clarification provided since the last pass) and derive acceptance_criteria: a specific, testable definition of done. If the task description already contains clear acceptance criteria, formalize them; if requirements are missing, ambiguous, or too vague to derive testable criteria from, set requirements_complete to false and write down exactly what is missing or unclear. Otherwise set requirements_complete to true. Do not guess at missing requirements — only proceed when they are actually clear."
         },
         "next": "init_pipeline_state",
         "conditions": [
@@ -107,42 +107,72 @@
       "clarify_requirements": {
         "type": "question",
         "settings": {
-          "action": "Answer the specific questions raised in the requirements review above so acceptance_criteria can be finalized."
+          "action": "The task description is missing information needed to derive clear, testable acceptance criteria. Please answer the specific questions raised by the requirements review above so the acceptance criteria can be finalized."
         },
         "next": "requirements_gate"
       },
       "init_pipeline_state": {
         "type": "systemAction",
         "settings": {
-          "action": "Set qas_iteration=0, qas_approved=false, architect_iteration=0, architect_approved=false, automated_review_iteration=0, automated_review_passed=false, pr_ready=false."
+          "action": "Initialize workflow state for a fresh implementation pass: set qas_iteration to 0, qas_approved to false, architect_iteration to 0, architect_approved to false, automated_review_iteration to 0, automated_review_passed to false, and pr_ready to false.",
+          "slotOps": [
+            {
+              "set": "qas_iteration",
+              "value": 0
+            },
+            {
+              "set": "qas_approved",
+              "value": false
+            },
+            {
+              "set": "architect_iteration",
+              "value": 0
+            },
+            {
+              "set": "architect_approved",
+              "value": false
+            },
+            {
+              "set": "automated_review_iteration",
+              "value": 0
+            },
+            {
+              "set": "automated_review_passed",
+              "value": false
+            },
+            {
+              "set": "pr_ready",
+              "value": false
+            }
+          ]
         },
         "next": "frontend_coding_agent"
       },
       "frontend_coding_agent": {
         "type": "agentAction",
         "settings": {
-          "action": "Frontend coding agent (UI/client-side logic). Per acceptance_criteria, implement/fix: UI layouts, forms, client-side state management, API call integrations, input validation. If rerouted here by QAS, System Architect, automated review, or human reviewer for a specific defect, fix exactly that defect. Produce complete working code files; document what changed and which acceptance criteria it addresses."
+          "action": "You are a frontend coding agent specializing in UI and client-side logic. Based on acceptance_criteria, implement or fix all frontend components: UI layouts, forms, client-side state management, API call integrations, and input validation. If you are here because QAS, the System Architect, automated review, or the human reviewer rerouted a specific defect to you, fix exactly that defect. Produce complete, working code files and document what you built or changed and which acceptance criteria it addresses."
         },
         "next": "backend_coding_agent"
       },
       "backend_coding_agent": {
         "type": "agentAction",
         "settings": {
-          "action": "Backend coding agent (server-side logic/APIs). Per acceptance_criteria, implement/fix: API endpoints, business logic services, authN/authZ, input validation, integrations with external systems. If rerouted here by QAS, System Architect, automated review, or human reviewer for a specific defect, fix exactly that defect. Produce complete working code files; document what changed and which acceptance criteria it addresses."
+          "action": "You are a backend coding agent specializing in server-side logic and APIs. Based on acceptance_criteria, implement or fix all backend components: API endpoints, business logic services, authentication and authorization, input validation, and integrations with external systems. If you are here because QAS, the System Architect, automated review, or the human reviewer rerouted a specific defect to you, fix exactly that defect. Produce complete, working code files and document what you built or changed and which acceptance criteria it addresses."
         },
         "next": "database_coding_agent"
       },
       "database_coding_agent": {
         "type": "agentAction",
         "settings": {
-          "action": "Database coding agent (data modeling/persistence). Per acceptance_criteria, implement/fix: schema definitions, migrations, indexes, queries, data access layer. If rerouted here by QAS, System Architect, automated review, or human reviewer for a specific defect, fix exactly that defect. Produce complete working code files; document what changed and which acceptance criteria it addresses."
+          "action": "You are a database coding agent specializing in data modeling and persistence. Based on acceptance_criteria, implement or fix all database components: schema definitions, migrations, indexes, queries, and the data access layer. If you are here because QAS, the System Architect, automated review, or the human reviewer rerouted a specific defect to you, fix exactly that defect. Produce complete, working code files and document what you built or changed and which acceptance criteria it addresses."
         },
         "next": "qas_validation"
       },
       "qas_validation": {
         "type": "agentAction",
         "settings": {
-          "action": "QAS — holds iteration authority. Increment qas_iteration by 1. Validate frontend/backend/database implementation against every item in acceptance_criteria. If all pass, set qas_approved=true. Else set qas_approved=false, identify the failing criterion and the layer owning the defect, set qas_reroute_target to exactly one of `frontend`, `backend`, or `database`, and write specific, actionable findings for that agent."
+          "action": "You are the Quality Assurance Specialist (QAS) and hold iteration authority over this pipeline. Increment qas_iteration by 1. Validate the current implementation from the frontend, backend, and database agents against every item in acceptance_criteria. If every criterion is met, set qas_approved to true. Otherwise set qas_approved to false, identify precisely which acceptance criterion failed and in which layer the defect lives, and set qas_reroute_target to exactly one of `frontend`, `backend`, or `database` — whichever agent owns the fix. Write specific, actionable findings for that agent."
         },
         "next": "frontend_coding_agent",
         "conditions": [
@@ -249,7 +279,7 @@
       "pr_shepherd": {
         "type": "agentAction",
         "settings": {
-          "action": "Release Train Engineer (PR shepherd) — do not write, fix, or modify code. Summarize frontend/backend/database changes and confirm QAS sign-off from qas_approved. If qas_approved=true, set pr_ready=true and prepare a PR summary for review. If qas_approved=false (cycle cap reached without approval), do not attempt a fix — set pr_ready=false and write an escalation summary of exactly which acceptance criteria remain unresolved and why."
+          "action": "You are the Release Train Engineer, acting as PR shepherd. You do NOT write, fix, or modify code. Summarize the changes made by the frontend, backend, and database agents, and confirm QAS sign-off from qas_approved. If qas_approved is true, set pr_ready to true and prepare a PR summary for review. If qas_approved is false (the QAS cycle cap was reached without approval), do not attempt to fix anything yourself — set pr_ready to false and write an escalation summary describing exactly which acceptance criteria remain unresolved and why."
         },
         "next": "architect_review",
         "conditions": [
@@ -276,14 +306,14 @@
       "escalate_unresolved_qas": {
         "type": "agentAction",
         "settings": {
-          "action": "QAS cycle cap was reached without approval; RTE escalated instead of fixing. Compile the QAS findings history and RTE's escalation summary into one report on the unresolved acceptance criteria, for human decision."
+          "action": "The QAS validation cycle cap was reached without approval and the Release Train Engineer escalated rather than attempting a fix. Compile the QAS findings history and the Release Train Engineer's escalation summary into a single report describing the unresolved acceptance criteria, for a human to decide how to proceed."
         },
         "next": "human_approval"
       },
       "architect_review": {
         "type": "agentAction",
         "settings": {
-          "action": "System Architect. Increment architect_iteration by 1. Review at the architecture/design level: component boundaries, frontend/backend/database integration correctness, consistency with existing system design, technical debt introduced — distinct from QAS's acceptance-criteria review; evaluate structure/design quality, not criteria pass/fail. If sound, set architect_approved=true. Else set architect_approved=false and write specific findings on what must change and which layer is affected."
+          "action": "You are the System Architect. Increment architect_iteration by 1. Review the implementation at the architecture/design level: component boundaries, integration correctness between frontend/backend/database, consistency with existing system design, and technical debt introduced. This is distinct from QAS's acceptance-criteria-level review — evaluate structure and design quality, not just whether acceptance criteria pass. If the design is sound, set architect_approved to true. Otherwise set architect_approved to false and write specific findings describing what must change and which layer is affected."
         },
         "next": "frontend_coding_agent",
         "conditions": [
@@ -342,7 +372,7 @@
       "automated_review": {
         "type": "agentAction",
         "settings": {
-          "action": "Run automated review: lint, style, cross-file consistency across all changed frontend/backend/database code. Increment automated_review_iteration by 1. If no blocking issues, set automated_review_passed=true. Else set automated_review_passed=false and list the specific blocking issues."
+          "action": "Run the automated review pass: lint, style, and cross-file consistency checks across all changed frontend, backend, and database code. Increment automated_review_iteration by 1. If no blocking issues are found, set automated_review_passed to true. Otherwise set automated_review_passed to false and list the specific blocking issues found."
         },
         "next": "frontend_coding_agent",
         "conditions": [
@@ -508,28 +538,110 @@
       "reset_for_recode": {
         "type": "systemAction",
         "settings": {
-          "action": "Reset qas_iteration=0, qas_approved=false, architect_iteration=0, architect_approved=false, automated_review_iteration=0, automated_review_passed=false, pr_ready=false, so the full validation pipeline re-runs after the human-flagged coding defect is fixed."
+          "action": "Reset qas_iteration to 0, qas_approved to false, architect_iteration to 0, architect_approved to false, automated_review_iteration to 0, automated_review_passed to false, and pr_ready to false, so the full validation pipeline re-runs after the human-flagged coding defect is fixed.",
+          "slotOps": [
+            {
+              "set": "qas_iteration",
+              "value": 0
+            },
+            {
+              "set": "qas_approved",
+              "value": false
+            },
+            {
+              "set": "architect_iteration",
+              "value": 0
+            },
+            {
+              "set": "architect_approved",
+              "value": false
+            },
+            {
+              "set": "automated_review_iteration",
+              "value": 0
+            },
+            {
+              "set": "automated_review_passed",
+              "value": false
+            },
+            {
+              "set": "pr_ready",
+              "value": false
+            }
+          ]
         },
         "next": "frontend_coding_agent"
       },
       "reset_for_qas": {
         "type": "systemAction",
         "settings": {
-          "action": "Reset qas_iteration=0, qas_approved=false, architect_iteration=0, architect_approved=false, automated_review_iteration=0, automated_review_passed=false, pr_ready=false, so QAS re-validates against the human's acceptance-criteria feedback and downstream gates re-run."
+          "action": "Reset qas_iteration to 0, qas_approved to false, architect_iteration to 0, architect_approved to false, automated_review_iteration to 0, automated_review_passed to false, and pr_ready to false, so QAS re-validates against the human's acceptance-criteria feedback and downstream gates re-run.",
+          "slotOps": [
+            {
+              "set": "qas_iteration",
+              "value": 0
+            },
+            {
+              "set": "qas_approved",
+              "value": false
+            },
+            {
+              "set": "architect_iteration",
+              "value": 0
+            },
+            {
+              "set": "architect_approved",
+              "value": false
+            },
+            {
+              "set": "automated_review_iteration",
+              "value": 0
+            },
+            {
+              "set": "automated_review_passed",
+              "value": false
+            },
+            {
+              "set": "pr_ready",
+              "value": false
+            }
+          ]
         },
         "next": "qas_validation"
       },
       "reset_for_architect": {
         "type": "systemAction",
         "settings": {
-          "action": "Reset architect_iteration=0, architect_approved=false, automated_review_iteration=0, automated_review_passed=false, pr_ready=false, so the System Architect re-reviews against the human's architecture feedback and downstream gates re-run."
+          "action": "Reset architect_iteration to 0, architect_approved to false, automated_review_iteration to 0, automated_review_passed to false, and pr_ready to false, so the System Architect re-reviews against the human's architecture feedback and downstream gates re-run.",
+          "slotOps": [
+            {
+              "set": "architect_iteration",
+              "value": 0
+            },
+            {
+              "set": "architect_approved",
+              "value": false
+            },
+            {
+              "set": "automated_review_iteration",
+              "value": 0
+            },
+            {
+              "set": "automated_review_passed",
+              "value": false
+            },
+            {
+              "set": "pr_ready",
+              "value": false
+            }
+          ]
         },
         "next": "architect_review"
       },
       "documentation_agent": {
         "type": "agentAction",
         "settings": {
-          "action": "Documentation agent. Write an implementation summary with sections: 1) What Was Built — feature overview and all components delivered. 2) Architecture — how frontend/backend/database integrate, informed by System Architect findings. 3) Acceptance Criteria Checklist — status of each item in acceptance_criteria. 4) Setup and Deployment Instructions — step-by-step guide to run/deploy. 5) Review History — every QAS reroute (agent, why), every architect finding, every automated review issue, and the human approval decision. 6) Future Improvements — recommended follow-up work. Ground every statement in acceptance_criteria and the actual code/findings produced during the pipeline."
+          "action": "You are a documentation agent. Write a comprehensive implementation summary document with these sections: 1) What Was Built — feature overview and all components delivered, 2) Architecture — how the frontend, backend, and database layers integrate, informed by the System Architect's findings, 3) Acceptance Criteria Checklist — confirm each item in acceptance_criteria and its status, 4) Setup and Deployment Instructions — step-by-step guide to run or deploy the implementation, 5) Review History — summarize every QAS reroute (which agent, why), every architect finding, every automated review issue, and the human approval decision, 6) Future Improvements — recommended follow-up work. Ground every statement in acceptance_criteria and the actual code and findings produced during the pipeline."
         }
       }
     },
@@ -539,6 +651,7 @@
         "steps": [
           "collect_task"
         ],
+        "preSystemSteps": [],
         "branchStep": null,
         "agent": null
       },
@@ -547,6 +660,7 @@
         "steps": [
           "requirements_gate"
         ],
+        "preSystemSteps": [],
         "branchStep": "requirements_gate",
         "agent": null
       },
@@ -555,6 +669,7 @@
         "steps": [
           "clarify_requirements"
         ],
+        "preSystemSteps": [],
         "branchStep": null,
         "agent": null
       },
@@ -566,6 +681,9 @@
           "database_coding_agent",
           "qas_validation"
         ],
+        "preSystemSteps": [
+          "init_pipeline_state"
+        ],
         "branchStep": "qas_validation",
         "agent": null
       },
@@ -574,6 +692,7 @@
         "steps": [
           "pr_shepherd"
         ],
+        "preSystemSteps": [],
         "branchStep": "pr_shepherd",
         "agent": null
       },
@@ -585,6 +704,7 @@
           "database_coding_agent",
           "qas_validation"
         ],
+        "preSystemSteps": [],
         "branchStep": "qas_validation",
         "agent": null
       },
@@ -595,6 +715,7 @@
           "database_coding_agent",
           "qas_validation"
         ],
+        "preSystemSteps": [],
         "branchStep": "qas_validation",
         "agent": null
       },
@@ -604,6 +725,7 @@
           "database_coding_agent",
           "qas_validation"
         ],
+        "preSystemSteps": [],
         "branchStep": "qas_validation",
         "agent": null
       },
@@ -612,6 +734,7 @@
         "steps": [
           "escalate_unresolved_qas"
         ],
+        "preSystemSteps": [],
         "branchStep": null,
         "agent": null
       },
@@ -620,6 +743,7 @@
         "steps": [
           "architect_review"
         ],
+        "preSystemSteps": [],
         "branchStep": "architect_review",
         "agent": null
       },
@@ -628,6 +752,7 @@
         "steps": [
           "human_approval"
         ],
+        "preSystemSteps": [],
         "branchStep": "human_approval",
         "agent": null
       },
@@ -636,6 +761,7 @@
         "steps": [
           "automated_review"
         ],
+        "preSystemSteps": [],
         "branchStep": "automated_review",
         "agent": null
       },
@@ -647,6 +773,9 @@
           "database_coding_agent",
           "qas_validation"
         ],
+        "preSystemSteps": [
+          "reset_for_recode"
+        ],
         "branchStep": "qas_validation",
         "agent": null
       },
@@ -654,6 +783,9 @@
         "id": "reset_for_qas",
         "steps": [
           "qas_validation"
+        ],
+        "preSystemSteps": [
+          "reset_for_qas"
         ],
         "branchStep": "qas_validation",
         "agent": null
@@ -663,6 +795,9 @@
         "steps": [
           "architect_review"
         ],
+        "preSystemSteps": [
+          "reset_for_architect"
+        ],
         "branchStep": "architect_review",
         "agent": null
       },
@@ -671,6 +806,7 @@
         "steps": [
           "documentation_agent"
         ],
+        "preSystemSteps": [],
         "branchStep": null,
         "agent": null
       }

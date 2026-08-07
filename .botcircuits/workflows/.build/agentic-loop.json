@@ -11,44 +11,62 @@
       "collect_task": {
         "type": "question",
         "settings": {
-          "action": "Ask the user to describe: the feature or problem, specific requirements, acceptance criteria, and relevant context (tech stack, constraints)."
+          "action": "Describe the task to implement: feature/problem, specific requirements, acceptance criteria, and context (tech stack, constraints)."
         },
         "next": "init_state"
       },
       "init_state": {
         "type": "systemAction",
         "settings": {
-          "action": "Set review_iteration=0, code_review_iteration=0, has_feedback=true, code_approved=false."
+          "action": "Set review_iteration=0, code_review_iteration=0, has_feedback=true, code_approved=false.",
+          "slotOps": [
+            {
+              "set": "review_iteration",
+              "value": 0
+            },
+            {
+              "set": "code_review_iteration",
+              "value": 0
+            },
+            {
+              "set": "has_feedback",
+              "value": "true"
+            },
+            {
+              "set": "code_approved",
+              "value": "false"
+            }
+          ]
         },
         "next": "planning_agent"
       },
       "planning_agent": {
         "type": "agentAction",
         "settings": {
-          "action": "Using the original task and any prior reviewer feedback, write or update the implementation plan with these sections: 1) Executive Summary, 2) Task Breakdown (subtasks with owners: frontend/backend/database), 3) Acceptance Criteria (specific, testable), 4) Technical Approach (per-component design decisions), 5) Dependencies and Risks, 6) Revision History (append dated entry noting changes). Output the full updated plan."
+          "action": "Create/update implementation plan using original task details and prior reviewer feedback. Sections: 1) Executive Summary 2) Task Breakdown (subtasks, owners: frontend/backend/database) 3) Acceptance Criteria (specific, testable) 4) Technical Approach (per-component design decisions) 5) Dependencies and Risks 6) Revision History (append dated entry per review cycle noting changes). Output full updated plan document."
         },
         "next": "plan_reviewer"
       },
       "plan_reviewer": {
         "type": "agentAction",
         "settings": {
-          "action": "Increment review_iteration by 1. Review the plan against original task requirements for: completeness, technical feasibility, correct acceptance criteria, edge case coverage, and clarity. If fully satisfactory: set has_feedback=false. Otherwise: set has_feedback=true and append specific actionable feedback to the plan's Revision History."
+          "action": "Increment review_iteration by 1. Review plan against original task requirements: completeness, technical feasibility, acceptance criteria correctness, edge case coverage, task breakdown clarity. If fully satisfactory, set has_feedback=false. Else set has_feedback=true and append specific, actionable feedback items to plan's Revision History detailing exactly what must be improved."
         },
         "conditions": [
           {
             "condition": "has_feedback is false",
             "next": "human_approval",
-            "expCondition": "has_feedback is 'false'"
+            "expCondition": "has_feedback is false"
           },
           {
             "condition": "review_iteration equals 5",
             "next": "human_approval",
-            "expCondition": "review_iteration is '5'"
+            "expCondition": "review_iteration is 5"
           },
           {
             "condition": "review_iteration exceeds 5",
             "next": "human_approval",
-            "expCondition": "review_iteration greater than '5'"
+            "expCondition": "review_iteration greater than 5"
           }
         ],
         "next": "planning_agent",
@@ -59,7 +77,7 @@
               {
                 "variable": "has_feedback",
                 "operator": "is",
-                "value": "false"
+                "value": false
               }
             ],
             "next": "human_approval"
@@ -70,7 +88,7 @@
               {
                 "variable": "review_iteration",
                 "operator": "is",
-                "value": "5"
+                "value": 5
               }
             ],
             "next": "human_approval"
@@ -81,7 +99,7 @@
               {
                 "variable": "review_iteration",
                 "operator": "greater than",
-                "value": "5"
+                "value": 5
               }
             ],
             "next": "human_approval"
@@ -91,18 +109,18 @@
       "human_approval": {
         "type": "question",
         "settings": {
-          "action": "Present the plan (including revision history) and ask the user to reply 'approve' to proceed or 'reject' with specific comments to revise."
+          "action": "Review the plan document above (including revision history). Reply 'approve' to proceed with implementation, or 'reject' with specific comments to revise the plan further."
         },
         "conditions": [
           {
             "condition": "human rejects the plan",
             "next": "reset_for_revision",
-            "expCondition": "human_plan_decision is 'reject'"
+            "expCondition": "human_approval_response is 'reject'"
           },
           {
             "condition": "human requests changes to the plan",
             "next": "reset_for_revision",
-            "expCondition": "human_plan_decision is 'reject'"
+            "expCondition": "human_approval_response is 'reject'"
           }
         ],
         "next": "frontend_coding_agent",
@@ -111,7 +129,7 @@
             "operator": "AND",
             "expressionList": [
               {
-                "variable": "human_plan_decision",
+                "variable": "human_approval_response",
                 "operator": "is",
                 "value": "reject"
               }
@@ -122,7 +140,7 @@
             "operator": "AND",
             "expressionList": [
               {
-                "variable": "human_plan_decision",
+                "variable": "human_approval_response",
                 "operator": "is",
                 "value": "reject"
               }
@@ -134,14 +152,24 @@
       "reset_for_revision": {
         "type": "systemAction",
         "settings": {
-          "action": "Set review_iteration=0, has_feedback=true."
+          "action": "Set review_iteration=0, has_feedback=true.",
+          "slotOps": [
+            {
+              "set": "review_iteration",
+              "value": 0
+            },
+            {
+              "set": "has_feedback",
+              "value": "true"
+            }
+          ]
         },
         "next": "planning_agent"
       },
       "frontend_coding_agent": {
         "type": "agentAction",
         "settings": {
-          "action": "Implement all frontend components per the approved plan: UI layouts, forms, client-side state management, API call integrations, input validation. Satisfy all plan acceptance criteria. Output complete working code files and note: what was built, which acceptance criteria were addressed, and any implementation decisions."
+          "action": "Implement all frontend components per approved plan: UI layouts, forms, client-side state management, API call integrations, input validation. Follow plan's acceptance criteria precisely. Produce complete, working code files. Document: what was built, which acceptance criteria addressed, implementation decisions."
         },
         "next": "backend_coding_agent",
         "agent": "claude-frontend"
@@ -149,7 +177,7 @@
       "backend_coding_agent": {
         "type": "agentAction",
         "settings": {
-          "action": "Implement all backend components per the approved plan: API endpoints, business logic services, auth/authorization, input validation, external system integrations. Satisfy all plan acceptance criteria. Output complete working code files and note: what was built, which acceptance criteria were addressed, and any implementation decisions."
+          "action": "Implement all backend components per approved plan: API endpoints, business logic services, authentication/authorization, input validation, integrations with external systems. Follow plan's acceptance criteria precisely. Produce complete, working code files. Document: what was built, which acceptance criteria addressed, implementation decisions."
         },
         "next": "database_coding_agent",
         "agent": "claude-backend"
@@ -157,30 +185,30 @@
       "database_coding_agent": {
         "type": "agentAction",
         "settings": {
-          "action": "Implement all database components per the approved plan: schema definitions, migrations, indexes, queries, data access layer. Satisfy all plan acceptance criteria. Output complete working code files and note: what was built, which acceptance criteria were addressed, and any implementation decisions."
+          "action": "Implement all database components per approved plan: schema definitions, migrations, indexes, queries, data access layer. Follow plan's acceptance criteria precisely. Produce complete, working code files. Document: what was built, which acceptance criteria addressed, implementation decisions."
         },
         "next": "code_reviewer"
       },
       "code_reviewer": {
         "type": "agentAction",
         "settings": {
-          "action": "Increment code_review_iteration by 1. Review all frontend, backend, and database code against the plan's acceptance criteria. Check: correctness, criterion completeness, code quality/consistency, security, and cross-component integration. If all criteria met and production-ready: set code_approved=true. Otherwise: set code_approved=false and output a report specifying which criteria are unmet and what each agent must fix."
+          "action": "Increment code_review_iteration by 1. Review all code from frontend, backend, and database agents against plan's acceptance criteria: correctness, per-criterion completeness, code quality/consistency, security, component integration. If every criterion is met and code is production-ready, set code_approved=true. Else set code_approved=false and produce a detailed review report specifying exactly which acceptance criteria are unmet and what each coding agent must fix."
         },
         "conditions": [
           {
             "condition": "code_approved is true",
             "next": "documentation_agent",
-            "expCondition": "code_approved is 'true'"
+            "expCondition": "code_approved is true"
           },
           {
             "condition": "code_review_iteration equals 3",
             "next": "documentation_agent",
-            "expCondition": "code_review_iteration is '3'"
+            "expCondition": "code_review_iteration is 3"
           },
           {
             "condition": "code_review_iteration exceeds 3",
             "next": "documentation_agent",
-            "expCondition": "code_review_iteration greater than '3'"
+            "expCondition": "code_review_iteration greater than 3"
           }
         ],
         "next": "frontend_coding_agent",
@@ -192,7 +220,7 @@
               {
                 "variable": "code_approved",
                 "operator": "is",
-                "value": "true"
+                "value": true
               }
             ],
             "next": "documentation_agent"
@@ -203,7 +231,7 @@
               {
                 "variable": "code_review_iteration",
                 "operator": "is",
-                "value": "3"
+                "value": 3
               }
             ],
             "next": "documentation_agent"
@@ -214,7 +242,7 @@
               {
                 "variable": "code_review_iteration",
                 "operator": "greater than",
-                "value": "3"
+                "value": 3
               }
             ],
             "next": "documentation_agent"
@@ -224,35 +252,35 @@
       "documentation_agent": {
         "type": "agentAction",
         "settings": {
-          "action": "Write an implementation summary with these sections: 1) What Was Built (feature overview and components), 2) Architecture (frontend/backend/database integration), 3) Acceptance Criteria Checklist (each criterion: met/partially met/not met), 4) Setup and Deployment Instructions (step-by-step), 5) Code Review Summary (findings and known limitations), 6) Future Improvements. Ground every statement in the approved plan and actual code produced."
+          "action": "Write a comprehensive implementation summary document. Sections: 1) What Was Built — feature overview and all components delivered 2) Architecture — how frontend, backend, database layers integrate 3) Acceptance Criteria Checklist — each plan criterion and status (met / partially met / not met) 4) Setup and Deployment Instructions — step-by-step guide to run/deploy 5) Code Review Summary — findings and known limitations 6) Future Improvements — recommended follow-up work. Ground every statement in the approved plan and actual code produced by the coding agents."
         }
       }
     },
     "variables": [
       {
         "variableName": "has_feedback",
-        "dataType": "string",
-        "description": "Indicates whether the plan reviewer has feedback requiring further revision; 'true' means feedback exists, 'false' means the plan is satisfactory"
+        "dataType": "boolean",
+        "description": "Whether the plan reviewer has actionable feedback requiring another planning iteration"
       },
       {
         "variableName": "review_iteration",
         "dataType": "number",
-        "description": "Counter tracking how many plan review cycles have been completed"
+        "description": "Count of plan review iterations completed so far"
       },
       {
-        "variableName": "human_plan_decision",
+        "variableName": "human_approval_response",
         "dataType": "string",
-        "description": "The human reviewer's decision on the implementation plan; 'approve' to proceed with implementation, 'reject' to request revisions"
+        "description": "The human's reply to the plan approval question, e.g. 'approve' or 'reject'"
       },
       {
         "variableName": "code_approved",
-        "dataType": "string",
-        "description": "Indicates whether the code reviewer has approved all code as production-ready; 'true' means approved, 'false' means issues remain"
+        "dataType": "boolean",
+        "description": "Whether the code reviewer has approved all code as meeting acceptance criteria and production-ready"
       },
       {
         "variableName": "code_review_iteration",
         "dataType": "number",
-        "description": "Counter tracking how many code review cycles have been completed"
+        "description": "Count of code review iterations completed so far"
       }
     ],
     "segments": [
@@ -261,6 +289,7 @@
         "steps": [
           "collect_task"
         ],
+        "preSystemSteps": [],
         "branchStep": null,
         "agent": null
       },
@@ -270,6 +299,9 @@
           "planning_agent",
           "plan_reviewer"
         ],
+        "preSystemSteps": [
+          "init_state"
+        ],
         "branchStep": "plan_reviewer",
         "agent": null
       },
@@ -278,6 +310,7 @@
         "steps": [
           "human_approval"
         ],
+        "preSystemSteps": [],
         "branchStep": "human_approval",
         "agent": null
       },
@@ -287,6 +320,7 @@
           "planning_agent",
           "plan_reviewer"
         ],
+        "preSystemSteps": [],
         "branchStep": "plan_reviewer",
         "agent": null
       },
@@ -296,6 +330,9 @@
           "planning_agent",
           "plan_reviewer"
         ],
+        "preSystemSteps": [
+          "reset_for_revision"
+        ],
         "branchStep": "plan_reviewer",
         "agent": null
       },
@@ -304,6 +341,7 @@
         "steps": [
           "frontend_coding_agent"
         ],
+        "preSystemSteps": [],
         "branchStep": null,
         "agent": "claude-frontend"
       },
@@ -312,6 +350,7 @@
         "steps": [
           "backend_coding_agent"
         ],
+        "preSystemSteps": [],
         "branchStep": null,
         "agent": "claude-backend"
       },
@@ -320,6 +359,7 @@
         "steps": [
           "database_coding_agent"
         ],
+        "preSystemSteps": [],
         "branchStep": null,
         "agent": null
       },
@@ -328,6 +368,7 @@
         "steps": [
           "code_reviewer"
         ],
+        "preSystemSteps": [],
         "branchStep": "code_reviewer",
         "agent": "claude-code-review"
       },
@@ -336,6 +377,7 @@
         "steps": [
           "documentation_agent"
         ],
+        "preSystemSteps": [],
         "branchStep": null,
         "agent": null
       }

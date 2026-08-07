@@ -18,7 +18,13 @@
             "init_state": {
                 "type": "systemAction",
                 "settings": {
-                    "action": "Initialize workflow state: set review_iteration to 0, set code_review_iteration to 0, set has_feedback to true, set code_approved to false."
+                    "action": "Initialize workflow state: set review_iteration to 0, set code_review_iteration to 0, set has_feedback to true, set code_approved to false.",
+                    "slotOps": [
+                        {"set": "review_iteration", "value": 0},
+                        {"set": "code_review_iteration", "value": 0},
+                        {"set": "has_feedback", "value": "true"},
+                        {"set": "code_approved", "value": "false"}
+                    ]
                 },
                 "next": "planning_agent"
             },
@@ -70,7 +76,11 @@
             "reset_for_revision": {
                 "type": "systemAction",
                 "settings": {
-                    "action": "Reset review_iteration to 0 and set has_feedback to true to allow a fresh planning and review cycle based on human feedback."
+                    "action": "Reset review_iteration to 0 and set has_feedback to true to allow a fresh planning and review cycle based on human feedback.",
+                    "slotOps": [
+                        {"set": "review_iteration", "value": 0},
+                        {"set": "has_feedback", "value": "true"}
+                    ]
                 },
                 "next": "planning_agent"
             },

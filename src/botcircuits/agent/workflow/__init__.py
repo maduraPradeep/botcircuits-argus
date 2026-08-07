@@ -207,6 +207,15 @@ async def _run_engine(
         event_sink=event_sink,
     )
 
+    if result.error:
+        # Engine aborted — surface the diagnostic and reset state so the next
+        # request starts fresh.
+        state["engine_paused_step"] = None
+        state["engine_slots"] = {}
+        state["session_id"] = None
+        state["finished_quietly"] = True
+        return f"Workflow aborted: {result.error}"
+
     if result.paused:
         # Park: remember where to resume and what we've collected.
         state["engine_paused_step"] = result.paused_step or resume_step

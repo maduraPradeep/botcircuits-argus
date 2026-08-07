@@ -22,6 +22,9 @@ Shape of each emitted segment::
     {
         "id": "<first step id of the run>",
         "steps": ["step_a", "step_b", ...],   # in execution order
+        "preSystemSteps": ["sys_a", ...],     # engine-side systemAction
+                                               # steps to run before the LLM
+                                               # call (slot ops / audit notes)
         "branchStep": "step_b" | None,         # the terminating branch
                                                # step, if the run ends on
                                                # one (else None)
@@ -107,6 +110,7 @@ def compute_segments(flow: dict) -> list[dict[str, Any]]:
         seen_segment_heads.add(head)
 
         ordered: list[str] = []
+        pre_system_steps: list[str] = []
         branch_step: str | None = None
         segment_agent: str | None = None
         cursor: str | None = head
@@ -122,6 +126,25 @@ def compute_segments(flow: dict) -> list[dict[str, Any]]:
             step = steps.get(cursor)
             if step is None:
                 break
+
+            # `start` is fully transparent — it just passes through to the
+            # first real step.
+            if step.get("type") == "start":
+                cursor = step.get("next")
+                continue
+
+            # A `systemAction` is engine-side bookkeeping: collect leading ones
+            # (before any pausing step in this segment) so the engine can apply
+            # their slot ops before the segment's LLM call. A systemAction
+            # reached after a pausing step would need to run between LLM calls,
+            # so we stop the segment and re-queue it as its own head.
+            if step.get("type") == "systemAction":
+                if ordered:
+                    queue.append(cursor)
+                    break
+                pre_system_steps.append(cursor)
+                cursor = step.get("next")
+                continue
 
             # A `question` always BEGINS its own segment. If we reached one
             # while a segment is already accumulating (it's not this segment's
@@ -176,10 +199,11 @@ def compute_segments(flow: dict) -> list[dict[str, Any]]:
                 break  # workflow ends after this step
             cursor = nxt
 
-        if ordered or branch_step:
+        if ordered or branch_step or pre_system_steps:
             segments.append({
                 "id": head,
                 "steps": ordered,
+                "preSystemSteps": pre_system_steps,
                 "branchStep": branch_step,
                 "agent": segment_agent,
             })

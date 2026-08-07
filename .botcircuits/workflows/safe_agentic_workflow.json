@@ -95,7 +95,16 @@
       "init_pipeline_state": {
         "type": "systemAction",
         "settings": {
-          "action": "Initialize workflow state for a fresh implementation pass: set qas_iteration to 0, qas_approved to false, architect_iteration to 0, architect_approved to false, automated_review_iteration to 0, automated_review_passed to false, and pr_ready to false."
+          "action": "Initialize workflow state for a fresh implementation pass: set qas_iteration to 0, qas_approved to false, architect_iteration to 0, architect_approved to false, automated_review_iteration to 0, automated_review_passed to false, and pr_ready to false.",
+          "slotOps": [
+            {"set": "qas_iteration", "value": 0},
+            {"set": "qas_approved", "value": false},
+            {"set": "architect_iteration", "value": 0},
+            {"set": "architect_approved", "value": false},
+            {"set": "automated_review_iteration", "value": 0},
+            {"set": "automated_review_passed", "value": false},
+            {"set": "pr_ready", "value": false}
+          ]
         },
         "next": "frontend_coding_agent"
       },
@@ -251,21 +260,46 @@
       "reset_for_recode": {
         "type": "systemAction",
         "settings": {
-          "action": "Reset qas_iteration to 0, qas_approved to false, architect_iteration to 0, architect_approved to false, automated_review_iteration to 0, automated_review_passed to false, and pr_ready to false, so the full validation pipeline re-runs after the human-flagged coding defect is fixed."
+          "action": "Reset qas_iteration to 0, qas_approved to false, architect_iteration to 0, architect_approved to false, automated_review_iteration to 0, automated_review_passed to false, and pr_ready to false, so the full validation pipeline re-runs after the human-flagged coding defect is fixed.",
+          "slotOps": [
+            {"set": "qas_iteration", "value": 0},
+            {"set": "qas_approved", "value": false},
+            {"set": "architect_iteration", "value": 0},
+            {"set": "architect_approved", "value": false},
+            {"set": "automated_review_iteration", "value": 0},
+            {"set": "automated_review_passed", "value": false},
+            {"set": "pr_ready", "value": false}
+          ]
         },
         "next": "frontend_coding_agent"
       },
       "reset_for_qas": {
         "type": "systemAction",
         "settings": {
-          "action": "Reset qas_iteration to 0, qas_approved to false, architect_iteration to 0, architect_approved to false, automated_review_iteration to 0, automated_review_passed to false, and pr_ready to false, so QAS re-validates against the human's acceptance-criteria feedback and downstream gates re-run."
+          "action": "Reset qas_iteration to 0, qas_approved to false, architect_iteration to 0, architect_approved to false, automated_review_iteration to 0, automated_review_passed to false, and pr_ready to false, so QAS re-validates against the human's acceptance-criteria feedback and downstream gates re-run.",
+          "slotOps": [
+            {"set": "qas_iteration", "value": 0},
+            {"set": "qas_approved", "value": false},
+            {"set": "architect_iteration", "value": 0},
+            {"set": "architect_approved", "value": false},
+            {"set": "automated_review_iteration", "value": 0},
+            {"set": "automated_review_passed", "value": false},
+            {"set": "pr_ready", "value": false}
+          ]
         },
         "next": "qas_validation"
       },
       "reset_for_architect": {
         "type": "systemAction",
         "settings": {
-          "action": "Reset architect_iteration to 0, architect_approved to false, automated_review_iteration to 0, automated_review_passed to false, and pr_ready to false, so the System Architect re-reviews against the human's architecture feedback and downstream gates re-run."
+          "action": "Reset architect_iteration to 0, architect_approved to false, automated_review_iteration to 0, automated_review_passed to false, and pr_ready to false, so the System Architect re-reviews against the human's architecture feedback and downstream gates re-run.",
+          "slotOps": [
+            {"set": "architect_iteration", "value": 0},
+            {"set": "architect_approved", "value": false},
+            {"set": "automated_review_iteration", "value": 0},
+            {"set": "automated_review_passed", "value": false},
+            {"set": "pr_ready", "value": false}
+          ]
         },
         "next": "architect_review"
       },

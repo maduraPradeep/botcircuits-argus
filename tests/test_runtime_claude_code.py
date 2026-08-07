@@ -358,3 +358,74 @@ def test_no_available_data_block_when_data_slots_empty(tmp_path):
         data_variables=[{"variableName": "tasks_data", "dataType": "string"}],
     ))
     assert "AVAILABLE DATA" not in res.text
+
+
+# -- failure surfacing -------------------------------------------------------
+
+
+def test_nonzero_exit_produces_error_result(tmp_path):
+    script = _write_fake_cli(tmp_path, "not json", rc=1)
+    rt = _runtime(script)
+    res = asyncio.run(rt.run_segment(
+        actions=["x"], branch_variables=[], system_notes=[], slots={},
+    ))
+    assert res.error
+    assert "exited rc=1" in res.error
+
+
+def test_unparseable_stdout_produces_error_result(tmp_path):
+    # A zero exit with no JSON contract is still a failure — the model ignored
+    # the output instructions and the engine cannot safely route.
+    script = _write_fake_cli(tmp_path, "just prose, no json", rc=0)
+    rt = _runtime(script)
+    res = asyncio.run(rt.run_segment(
+        actions=["x"], branch_variables=[], system_notes=[], slots={},
+    ))
+    assert res.error
+    assert "no parseable JSON contract" in res.error
+
+
+# -- Tier-2 guard / memoization ----------------------------------------------
+
+
+def test_tier2_skipped_on_repeated_empty_context(tmp_path):
+    """When the user's last message is empty and the exact same (step, context)
+    was already attempted, the expensive CLI spawn is skipped."""
+    invocations: list[str] = []
+
+    def make_script():
+        script = tmp_path / "countclaude"
+        script.write_text(textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import sys
+            invocations = []
+            try:
+                with open({str(tmp_path / "invocations.txt")!r}) as f:
+                    invocations = f.read().splitlines()
+            except FileNotFoundError:
+                pass
+            invocations.append("called")
+            with open({str(tmp_path / "invocations.txt")!r}, "w") as f:
+                f.write("\\n".join(invocations))
+            sys.stdout.write('{{"normalized": {{}}}}')
+        """))
+        script.chmod(script.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+        return script
+
+    script = make_script()
+    rt = _runtime(script)
+    flow = {"steps": {"s1": {"type": "question", "choices": []}}}
+
+    async def resolve():
+        for _ in range(3):
+            await rt.resolve_slots(
+                flow=flow, step_id="s1",
+                variables=[{"variableName": "color", "dataType": "string"}],
+                slots={},  # empty last user message, identical context
+            )
+
+    asyncio.run(resolve())
+    invocations = (tmp_path / "invocations.txt").read_text().splitlines()
+    # First call hits the CLI; subsequent identical empty-context calls are
+    # guarded and reuse the cached empty result.
+    assert invocations == ["called"]

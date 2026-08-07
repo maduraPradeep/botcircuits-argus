@@ -63,7 +63,15 @@ _REGISTRY: dict[str, _RuntimeSpec] = {
         # runs in the MAIN agent's working directory (see ClaudeCodeRuntime),
         # so it inherits the project's `.claude/settings.json` permission rules
         # — the same policy the user already approved for the main session.
-        command=("claude", "-p", "{prompt}", "--output-format", "json"),
+        # MCP servers are opt-OUT by default (strict empty config) because
+        # every spawned process was paying ~40K tokens to boot globally-
+        # configured MCP servers that most segments don't need. Workflows that
+        # genuinely need an MCP server can opt back in via
+        # `runtimes.claude-code.command` in `.botcircuits/settings.json`.
+        command=(
+            "claude", "-p", "{prompt}", "--output-format", "json",
+            "--strict-mcp-config", "--mcp-config", "'{}'",
+        ),
     ),
     # Stubs: registered for detection/selection now; their result parsing
     # may need a per-provider adapter in result.py when implemented.

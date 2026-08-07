@@ -120,6 +120,12 @@ async def _step(
         resolve_unfilled=lambda **kw: runtime.resolve_slots(**kw),
     )
 
+    if result.error:
+        _clear_state(name)
+        clean = {k: v for k, v in (result.slots or {}).items()
+                 if not k.startswith("__")}
+        return {"status": "error", "error": result.error, "slots": clean}
+
     if result.paused:
         # Persist the resume cursor + slots for the next invocation.
         _save_state(name, {

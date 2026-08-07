@@ -425,6 +425,22 @@ async def _run(
 
     usage_dict = result.usage.to_dict() if result.usage else None
 
+    if result.error:
+        _clear_state(name)
+        clean_slots = {
+            k: v for k, v in (result.slots or {}).items()
+            if not k.startswith("__")
+        }
+        if trace:
+            trace.end(status="error", summary=result.error, slots=result.slots)
+        out: dict[str, Any] = {
+            "status": "error", "error": result.error, "name": name,
+            "slots": clean_slots,
+        }
+        if usage_dict:
+            out["usage"] = usage_dict
+        return out
+
     if result.paused:
         _save_state(name, {
             "engine_paused_step": result.paused_step or resume_step,
